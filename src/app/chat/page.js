@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import socket from "@/lib/socket";
 
@@ -9,6 +9,9 @@ const API_URL = "http://localhost:5000";
 export default function ChatPage() {
   const router = useRouter();
 
+  const messagesEndRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
   // ============================================
   // STATE
   // ============================================
@@ -17,6 +20,16 @@ export default function ChatPage() {
 
   const [users, setUsers] = useState([]);
   const [search, setSearch] = useState("");
+
+  // Recent conversations
+  const [conversations, setConversations] = useState([]);
+
+  const [loadingConversations, setLoadingConversations] =
+    useState(true);
+
+  const [chatFilter, setChatFilter] = useState("all");
+  const [mobileChatOpen, setMobileChatOpen] =
+    useState(false);
 
   const [selectedUser, setSelectedUser] = useState(null);
   const [conversation, setConversation] = useState(null);
@@ -36,6 +49,56 @@ export default function ChatPage() {
   const [typingTimeout, setTypingTimeout] = useState(null);
 
   const [error, setError] = useState("");
+
+
+
+  // ============================================
+  // AUTOMATIC MESSAGE SCROLLING
+  // ============================================
+
+  const scrollToBottom = (behavior = "smooth") => {
+    const container = messagesContainerRef.current;
+
+    if (!container) return;
+
+    container.scrollTo({
+      top: container.scrollHeight,
+      behavior,
+    });
+  };
+
+  const handleMessageScroll = () => {
+    const container = messagesContainerRef.current;
+
+    if (!container) return;
+
+    const distanceFromBottom =
+      container.scrollHeight -
+      container.scrollTop -
+      container.clientHeight;
+
+    shouldAutoScrollRef.current =
+      distanceFromBottom < 150;
+  };
+
+  useEffect(() => {
+    if (shouldAutoScrollRef.current) {
+      scrollToBottom("smooth");
+    }
+  }, [messages, isTyping]);
+
+  useEffect(() => {
+    if (!loadingMessages && !loadingConversation) {
+      shouldAutoScrollRef.current = true;
+
+      scrollToBottom("instant");
+
+    }
+  }, [
+    conversation?._id,
+    loadingMessages,
+    loadingConversation,
+  ]);
 
   // ============================================
   // 1. LOAD USER + USERS
@@ -73,7 +136,52 @@ export default function ChatPage() {
 
     // Load all users
     fetchUsers(token);
+
+    // Load recent conversations
+    fetchConversations(token);
   }, [router]);
+
+  useEffect(() => {
+    const handleMessagesSeen = ({
+      conversationId,
+      userId,
+    }) => {
+      console.log("Read receipt received:", {
+        conversationId,
+        userId,
+      });
+
+      setMessages((previousMessages) =>
+        previousMessages.map((message) => {
+          const senderId =
+            message.sender?._id || message.sender;
+
+          const messageConversationId =
+            message.conversation?._id ||
+            message.conversation;
+
+          if (
+            String(messageConversationId) ===
+            String(conversationId) &&
+            String(senderId) !== String(userId)
+          ) {
+            return {
+              ...message,
+              seen: true,
+            };
+          }
+
+          return message;
+        })
+      );
+    };
+
+    socket.on("messages:seen", handleMessagesSeen);
+
+    return () => {
+      socket.off("messages:seen", handleMessagesSeen);
+    };
+  }, []);
 
   // ============================================
   // 2. SOCKET CONNECTION
@@ -239,6 +347,90 @@ export default function ChatPage() {
     };
   }, []);
 
+
+  // ============================================
+  // REAL-TIME CONVERSATION UPDATES
+  // ============================================
+
+  useEffect(() => {
+    const handleConversationUpdated = ({
+      conversationId,
+    }) => {
+      console.log(
+        "🔄 Conversation update received:",
+        conversationId
+      );
+
+      const token = localStorage.getItem("token");
+
+      if (!token) return;
+
+      // Refresh sidebar silently
+      fetchConversations(token, false);
+    };
+
+    socket.on(
+      "conversation:updated",
+      handleConversationUpdated
+    );
+
+    return () => {
+      socket.off(
+        "conversation:updated",
+        handleConversationUpdated
+      );
+    };
+  }, []);
+
+  // ============================================
+  // SOCKET RECONNECTION HANDLING
+  // ============================================
+
+  useEffect(() => {
+    const handleReconnect = async () => {
+      const token = localStorage.getItem("token");
+
+      if (!token) return;
+
+      console.log("🔄 Synchronizing after socket connection");
+
+      // Refresh recent conversations
+      fetchConversations(token, false);
+
+      // Refresh users and presence
+      fetchUsers(token);
+
+      // Rejoin currently opened conversation
+      if (conversation?._id) {
+        socket.emit(
+          "join:conversation",
+          conversation._id
+        );
+
+        // Load messages missed during disconnection
+        await fetchMessages(
+          conversation._id,
+          token
+        );
+
+        // Mark incoming messages as seen
+        if (
+          document.visibilityState === "visible"
+        ) {
+          socket.emit("message:seen", {
+            conversationId: conversation._id,
+          });
+        }
+      }
+    };
+
+    socket.on("connect", handleReconnect);
+
+    return () => {
+      socket.off("connect", handleReconnect);
+    };
+  }, [conversation?._id]);
+
   // ============================================
   // 3. RECEIVE REAL-TIME MESSAGE
   // ============================================
@@ -264,8 +456,7 @@ export default function ChatPage() {
         // Prevent duplicate messages
         const alreadyExists =
           previousMessages.some(
-            (item) =>
-              item._id === message._id
+            (item) => item._id === message._id
           );
 
         if (alreadyExists) {
@@ -277,8 +468,22 @@ export default function ChatPage() {
           message,
         ];
       });
-    };
 
+      // NEW: Get sender ID
+      // Mark incoming message as seen
+      if (
+        user &&
+        !isMyMessage(message) &&
+        socket.connected &&
+        document.visibilityState === "visible"
+      ) {
+        socket.emit("message:seen", {
+          conversationId: conversation._id,
+        });
+
+        console.log("Incoming message marked as seen");
+      }
+    };
     const handleMessageError = (error) => {
       console.error(
         "Message error:",
@@ -310,10 +515,49 @@ export default function ChatPage() {
       socket.off(
         "message:error",
         handleMessageError
+
+      );
+    };
+  }, [conversation, user]);
+
+
+  useEffect(() => {
+    const markMessagesAsSeen = () => {
+      if (
+        conversation?._id &&
+        socket.connected &&
+        document.visibilityState === "visible"
+      ) {
+        socket.emit("message:seen", {
+          conversationId: conversation._id,
+        });
+
+        console.log("Conversation marked as seen");
+      }
+    };
+
+    window.addEventListener(
+      "focus",
+      markMessagesAsSeen
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      markMessagesAsSeen
+    );
+
+    return () => {
+      window.removeEventListener(
+        "focus",
+        markMessagesAsSeen
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        markMessagesAsSeen
       );
     };
   }, [conversation]);
-
 
   useEffect(() => {
     const handleTypingStart = ({
@@ -413,6 +657,68 @@ export default function ChatPage() {
   };
 
   // ============================================
+  // FETCH RECENT CONVERSATIONS
+  // ============================================
+
+  const fetchConversations = async (
+    token,
+    showLoading = true
+  ) => {
+    try {
+      if (showLoading) {
+        setLoadingConversations(true);
+      }
+
+      const response = await fetch(
+        `${API_URL}/api/conversations`,
+        {
+          method: "GET",
+
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+
+          cache: "no-store",
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message ||
+          "Failed to fetch conversations"
+        );
+      }
+
+      setConversations(data.conversations || []);
+
+      console.log(
+        "Recent conversations updated:",
+        data.conversations
+      );
+
+    } catch (error) {
+      console.error(
+        "Fetch conversations error:",
+        error
+      );
+
+      if (showLoading) {
+        setError(
+          error.message ||
+          "Unable to load conversations"
+        );
+      }
+
+    } finally {
+      if (showLoading) {
+        setLoadingConversations(false);
+      }
+    }
+  };
+
+  // ============================================
   // 5. OPEN CONVERSATION
   // ============================================
 
@@ -420,7 +726,29 @@ export default function ChatPage() {
     selected
   ) => {
     try {
+      if (loadingConversation) return;
+
+      shouldAutoScrollRef.current = true;
+
+      // Leave previous conversation room
+      if (conversation?._id && socket.connected) {
+        socket.emit(
+          "leave:conversation",
+          conversation._id
+        );
+      }
+
+      // Reset previous typing state
+      if (typingTimeout) {
+        clearTimeout(typingTimeout);
+        setTypingTimeout(null);
+      }
+
+      setIsTyping(false);
+      setMessageText("");
+
       setSelectedUser(selected);
+      setMobileChatOpen(true);
 
       setConversation(null);
       setMessages([]);
@@ -476,6 +804,8 @@ export default function ChatPage() {
       setConversation(
         currentConversation
       );
+      // Refresh recent conversations
+      fetchConversations(token, false);
 
       // Join Socket.IO room
       if (socket.connected) {
@@ -495,10 +825,27 @@ export default function ChatPage() {
       }
 
       // Load previous messages
+      // Load previous messages
       await fetchMessages(
         currentConversation._id,
         token
       );
+
+      // Mark messages as seen
+      // Mark messages as seen
+      if (
+        socket.connected &&
+        document.visibilityState === "visible"
+      ) {
+        socket.emit("message:seen", {
+          conversationId: currentConversation._id,
+        });
+
+        console.log(
+          "Read receipt sent:",
+          currentConversation._id
+        );
+      }
     } catch (error) {
       console.error(
         "Open conversation error:",
@@ -591,6 +938,8 @@ export default function ChatPage() {
       return;
     }
 
+    shouldAutoScrollRef.current = true;
+
     socket.emit("send:message", {
       conversationId: conversation._id,
       text: messageText.trim(),
@@ -643,23 +992,52 @@ export default function ChatPage() {
   // 10. SEARCH USERS
   // ============================================
 
-  const filteredUsers =
-    users.filter((item) => {
-      const name =
-        item.name?.toLowerCase() || "";
+  const filteredUsers = users.filter((person) => {
+    const currentUserId =
+      user?._id || user?.id || user?.userId;
 
-      const email =
-        item.email?.toLowerCase() || "";
+    const searchTerm = search.trim().toLowerCase();
 
-      const searchText =
-        search.toLowerCase();
+    const isCurrentUser =
+      String(person._id) === String(currentUserId);
 
-      return (
-        name.includes(searchText) ||
-        email.includes(searchText)
-      );
-    });
+    const matchesSearch =
+      person.name?.toLowerCase().includes(searchTerm) ||
+      person.email?.toLowerCase().includes(searchTerm);
 
+    return !isCurrentUser && matchesSearch;
+  });
+
+
+  const filteredConversations = conversations.filter(
+    (chat) => {
+      const participant = getOtherParticipant(chat);
+
+      if (!participant) return false;
+
+      const searchTerm = search.trim().toLowerCase();
+
+      const matchesSearch =
+        participant.name?.toLowerCase().includes(searchTerm) ||
+        participant.email?.toLowerCase().includes(searchTerm);
+
+      const matchesFilter =
+        chatFilter === "unread"
+          ? chat.unreadCount > 0
+          : true;
+
+      return matchesSearch && matchesFilter;
+    }
+  );
+
+  const newChatUsers = filteredUsers.filter((person) => {
+    return !conversations.some((chat) =>
+      chat.participants?.some(
+        (participant) =>
+          String(participant?._id) === String(person._id)
+      )
+    );
+  });
   // ============================================
   // 11. CHECK MESSAGE OWNER
   // ============================================
@@ -670,25 +1048,160 @@ export default function ChatPage() {
     }
 
     const senderId =
-      typeof message.sender ===
-        "object"
-        ? message.sender?._id
-        : message.sender;
+      message.sender?._id ||
+      message.sender?.id ||
+      message.sender;
 
     const currentUserId =
-      user?._id;
+      user._id || user.id || user.userId;
 
-    if (
-      !senderId ||
-      !currentUserId
-    ) {
+    if (!senderId || !currentUserId) {
       return false;
     }
 
-    return (
-      String(senderId) ===
-      String(currentUserId)
+    return String(senderId) === String(currentUserId);
+  };
+
+  // ============================================
+  // GET OTHER CONVERSATION PARTICIPANT
+  // ============================================
+
+  function getOtherParticipant(chat) {
+    const currentUserId =
+      user?._id || user?.id || user?.userId;
+
+    if (!currentUserId) {
+      return null;
+    }
+
+    const participant = chat?.participants?.find(
+      (person) =>
+        person &&
+        String(person._id) !== String(currentUserId)
     );
+
+    if (!participant) return null;
+
+    // Use latest online/offline information
+    const latestUser = users.find(
+      (person) =>
+        String(person._id) === String(participant._id)
+    );
+
+    return {
+      ...participant,
+      ...latestUser,
+    };
+  }
+
+
+
+  const formatChatTime = (date) => {
+    if (!date) return "";
+
+    const messageDate = new Date(date);
+    const today = new Date();
+
+    const yesterday = new Date();
+    yesterday.setDate(today.getDate() - 1);
+
+    if (
+      messageDate.toDateString() ===
+      today.toDateString()
+    ) {
+      return messageDate.toLocaleTimeString("en-IN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+    }
+
+    if (
+      messageDate.toDateString() ===
+      yesterday.toDateString()
+    ) {
+      return "Yesterday";
+    }
+
+    return messageDate.toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+    });
+  };
+
+  const getLastMessagePreview = (chat) => {
+    const lastMessage = chat.lastMessage;
+
+    if (!lastMessage) {
+      return "No messages yet";
+    }
+
+    const currentUserId =
+      user?._id || user?.id || user?.userId;
+
+    const senderId =
+      lastMessage.sender?._id ||
+      lastMessage.sender?.id ||
+      lastMessage.sender;
+
+    const isMine =
+      String(senderId) === String(currentUserId);
+
+    let preview = lastMessage.text || "";
+
+    switch (lastMessage.messageType) {
+      case "image":
+        preview = "📷 Photo";
+        break;
+
+      case "video":
+        preview = "🎥 Video";
+        break;
+
+      case "audio":
+        preview = "🎵 Audio";
+        break;
+
+      case "file":
+        preview = "📎 Document";
+        break;
+
+      default:
+        preview = lastMessage.text || "Message";
+    }
+
+    return isMine ? `You: ${preview}` : preview;
+  };
+
+
+
+  // ============================================
+  // MOBILE BACK NAVIGATION
+  // ============================================
+
+  const handleMobileBack = () => {
+    if (conversation?._id && socket.connected) {
+      socket.emit("typing:stop", {
+        conversationId: conversation._id,
+      });
+
+      socket.emit(
+        "leave:conversation",
+        conversation._id
+      );
+    }
+
+    if (typingTimeout) {
+      clearTimeout(typingTimeout);
+      setTypingTimeout(null);
+    }
+
+    setMobileChatOpen(false);
+    setSelectedUser(null);
+    setConversation(null);
+    setMessages([]);
+    setMessageText("");
+    setIsTyping(false);
   };
 
   // ============================================
@@ -696,19 +1209,23 @@ export default function ChatPage() {
   // ============================================
 
   return (
-    <main className="flex h-screen bg-gray-100 text-gray-900">
+    <main className="flex h-dvh w-full overflow-hidden bg-gray-100 text-gray-900">
 
       {/* ====================================== */}
       {/* SIDEBAR */}
       {/* ====================================== */}
 
-      <aside className="flex w-full max-w-sm flex-col border-r border-gray-200 bg-white">
+      <aside
+        className={`${mobileChatOpen ? "hidden" : "flex"
+          } h-full w-full shrink-0 flex-col
+  border-r border-gray-200 bg-white
+  md:flex md:w-80 lg:w-96`}
+      >
 
         {/* HEADER */}
+        <div className="flex h-16 shrink-0 items-center justify-between border-b border-gray-200 px-5">
 
-        <div className="flex h-16 items-center justify-between border-b border-gray-200 px-5">
-
-          <h1 className="text-xl font-bold text-gray-900">
+          <h1 className="text-2xl font-bold text-green-700">
             ChatVerse
           </h1>
 
@@ -722,27 +1239,23 @@ export default function ChatPage() {
         </div>
 
         {/* CURRENT USER */}
-
         <div className="border-b border-gray-200 px-4 py-4">
 
           <div className="flex items-center gap-3">
 
-            <div className="flex h-11 w-11 items-center justify-center rounded-full bg-gray-900 font-semibold text-white">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-green-700 font-semibold text-white">
 
-              {user?.name
-                ?.charAt(0)
-                .toUpperCase() || "U"}
+              {user?.name?.charAt(0).toUpperCase() || "U"}
 
             </div>
 
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
 
               <h2 className="truncate font-semibold text-gray-900">
-                {user?.name ||
-                  "Loading..."}
+                {user?.name || "Loading..."}
               </h2>
 
-              <p className="truncate text-xs font-medium text-gray-500">
+              <p className="truncate text-xs text-gray-500">
                 {user?.email || ""}
               </p>
 
@@ -753,8 +1266,7 @@ export default function ChatPage() {
         </div>
 
         {/* SEARCH */}
-
-        <div className="border-b border-gray-100 p-3">
+        <div className="px-3 pb-2 pt-3">
 
           <div className="relative">
 
@@ -764,147 +1276,281 @@ export default function ChatPage() {
 
             <input
               type="text"
-              placeholder="Search people..."
+              placeholder="Search people or chats..."
               value={search}
-              onChange={(e) =>
-                setSearch(
-                  e.target.value
-                )
-              }
-              className="w-full rounded-xl bg-gray-100 py-3 pl-10 pr-4 text-sm text-gray-900 outline-none placeholder:text-gray-500 focus:ring-2 focus:ring-gray-300"
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full rounded-xl bg-gray-100 py-3 pl-10 pr-10 text-sm text-gray-900 outline-none focus:ring-2 focus:ring-green-200"
             />
+
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500"
+              >
+                ✕
+              </button>
+            )}
 
           </div>
 
         </div>
 
-        {/* PEOPLE */}
+        {/* CHAT FILTERS */}
+        <div className="flex gap-2 border-b border-gray-100 px-4 pb-3">
 
-        <div className="flex-1 overflow-y-auto">
+          <button
+            onClick={() => setChatFilter("all")}
+            className={`rounded-full px-4 py-2 text-sm font-medium transition ${chatFilter === "all"
+              ? "bg-green-100 text-green-800"
+              : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              }`}
+          >
+            All
+          </button>
+
+          <button
+            onClick={() => setChatFilter("unread")}
+            className={`rounded-full px-4 py-2 text-sm font-medium transition ${chatFilter === "unread"
+              ? "bg-green-100 text-green-800"
+              : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              }`}
+          >
+            Unread
+
+            {conversations.filter(
+              (chat) => chat.unreadCount > 0
+            ).length > 0 && (
+                <span className="ml-2">
+                  {conversations.filter(
+                    (chat) => chat.unreadCount > 0
+                  ).length}
+                </span>
+              )}
+
+          </button>
+
+        </div>
+
+        {/* SCROLLABLE CHAT LIST */}
+        <div className="min-h-0 flex-1 overflow-y-auto">
 
           <div className="px-4 pb-2 pt-4">
-
             <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-              People
+              {chatFilter === "unread"
+                ? "Unread chats"
+                : "Recent chats"}
             </p>
-
           </div>
 
-          {/* Loading */}
-
-          {loadingUsers && (
+          {/* LOADING CONVERSATIONS */}
+          {loadingConversations && (
             <div className="px-5 py-8 text-center">
-
-              <p className="font-medium text-gray-600">
-                Loading users...
+              <p className="text-sm text-gray-500">
+                Loading conversations...
               </p>
-
             </div>
           )}
 
-          {/* Error */}
-
-          {!loadingUsers &&
+          {/* ERROR */}
+          {!loadingConversations &&
             error &&
-            users.length === 0 && (
+            conversations.length === 0 && (
               <div className="px-5 py-8 text-center">
-
-                <p className="font-medium text-red-600">
+                <p className="text-sm text-red-600">
                   {error}
                 </p>
-
               </div>
             )}
 
-          {/* No users */}
-
-          {!loadingUsers &&
+          {/* EMPTY CONVERSATIONS */}
+          {!loadingConversations &&
             !error &&
-            filteredUsers.length === 0 && (
-              <div className="px-5 py-10 text-center">
+            filteredConversations.length === 0 && (
+              <div className="px-5 py-8 text-center">
+
+                <div className="mb-3 text-3xl">
+                  💬
+                </div>
 
                 <p className="font-medium text-gray-700">
-                  No users found
+                  {chatFilter === "unread"
+                    ? "No unread messages"
+                    : search.trim()
+                      ? "No matching chats"
+                      : "No conversations yet"}
                 </p>
 
-                <p className="mt-1 text-sm text-gray-500">
-                  Try another search.
+                <p className="mt-1 text-xs text-gray-500">
+                  {chatFilter === "unread"
+                    ? "You're all caught up!"
+                    : "Search for someone to start chatting."}
                 </p>
 
               </div>
             )}
 
-          {/* User list */}
+          {/* RECENT CONVERSATIONS */}
+          {!loadingConversations &&
+            filteredConversations.map((chat) => {
 
-          {!loadingUsers &&
-            filteredUsers.map(
-              (item) => (
+              const participant = getOtherParticipant(chat);
+
+              if (!participant) return null;
+
+              const isSelected =
+                String(selectedUser?._id) ===
+                String(participant._id);
+
+              const hasUnread = chat.unreadCount > 0;
+
+              return (
                 <button
-                  key={item._id}
-                  onClick={() =>
-                    openConversation(
-                      item
-                    )
-                  }
-                  className={`flex w-full items-center gap-3 px-4 py-3 text-left transition ${selectedUser?._id ===
-                    item._id
-                    ? "bg-gray-100"
+                  key={chat._id}
+                  onClick={() => {
+                    setSearch("");
+                    openConversation(participant);
+                  }}
+                  className={`flex w-full items-center gap-3 border-b border-gray-100 px-4 py-4 text-left transition ${isSelected
+                    ? "bg-green-50"
                     : "hover:bg-gray-50"
                     }`}
                 >
 
-                  {/* Avatar */}
+                  {/* AVATAR */}
+                  <div className="relative shrink-0">
 
-                  <div className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-full bg-gray-800 font-semibold text-white">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-200 font-semibold text-gray-700">
 
-                    {item.name
-                      ?.charAt(0)
-                      .toUpperCase() ||
-                      "U"}
+                      {participant.name
+                        ?.charAt(0)
+                        .toUpperCase() || "U"}
+
+                    </div>
+
+                    {participant.isOnline && (
+                      <span className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-white bg-green-500" />
+                    )}
 
                   </div>
 
-                  {/* User details */}
-
+                  {/* NAME AND MESSAGE PREVIEW */}
                   <div className="min-w-0 flex-1">
 
                     <h3 className="truncate font-semibold text-gray-900">
-                      {item.name}
+                      {participant.name}
                     </h3>
 
-                    <p className="mt-1 truncate text-sm text-gray-600">
-                      {item.status ||
-                        item.email}
+                    <p
+                      className={`mt-1 truncate text-sm ${hasUnread
+                        ? "font-semibold text-gray-800"
+                        : "text-gray-500"
+                        }`}
+                    >
+                      {getLastMessagePreview(chat)}
                     </p>
 
                   </div>
 
-                  {/* Online indicator */}
+                  {/* TIME AND UNREAD COUNT */}
+                  <div className="flex shrink-0 flex-col items-end gap-2">
 
-                  {item.isOnline && (
-                    <div className="flex items-center gap-2">
-                      <div
-                        className={`h-2.5 w-2.5 rounded-full ${item.isOnline
-                          ? "bg-green-500"
-                          : "bg-gray-400"
-                          }`}
-                      />
+                    <span
+                      className={`text-xs ${hasUnread
+                        ? "font-medium text-green-600"
+                        : "text-gray-500"
+                        }`}
+                    >
+                      {formatChatTime(
+                        chat.lastMessage?.createdAt
+                      )}
+                    </span>
 
-                      <span
-                        className={`text-xs font-medium ${item.isOnline
-                          ? "text-green-600"
-                          : "text-gray-500"
-                          }`}
-                      >
-                        {item.isOnline
-                          ? "Online"
-                          : "Offline"}
+                    {hasUnread && (
+                      <span className="flex min-h-5 min-w-5 items-center justify-center rounded-full bg-green-600 px-1.5 text-xs font-semibold text-white">
+
+                        {chat.unreadCount > 99
+                          ? "99+"
+                          : chat.unreadCount}
+
                       </span>
-                    </div>
-                  )}
+                    )}
+
+                  </div>
 
                 </button>
-              )
+              );
+            })}
+
+          {/* SEARCH RESULTS FOR NEW CHATS */}
+          {search.trim() &&
+            chatFilter === "all" && (
+              <div>
+
+                <div className="px-4 pb-2 pt-5">
+
+                  <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+                    Start a new chat
+                  </p>
+
+                </div>
+
+                {loadingUsers && (
+                  <p className="px-4 py-4 text-sm text-gray-500">
+                    Searching users...
+                  </p>
+                )}
+
+                {!loadingUsers &&
+                  newChatUsers.length === 0 && (
+                    <p className="px-4 py-4 text-sm text-gray-500">
+                      No new users found.
+                    </p>
+                  )}
+
+                {!loadingUsers &&
+                  newChatUsers.map((person) => (
+                    <button
+                      key={person._id}
+                      onClick={() => {
+                        setSearch("");
+                        openConversation(person);
+                      }}
+                      className="flex w-full items-center gap-3 border-b border-gray-100 px-4 py-3 text-left hover:bg-gray-50"
+                    >
+
+                      <div className="relative shrink-0">
+
+                        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-800 font-semibold text-white">
+
+                          {person.name
+                            ?.charAt(0)
+                            .toUpperCase() || "U"}
+
+                        </div>
+
+                        {person.isOnline && (
+                          <span className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-white bg-green-500" />
+                        )}
+
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+
+                        <h3 className="truncate font-semibold text-gray-900">
+                          {person.name}
+                        </h3>
+
+                        <p className="mt-1 truncate text-sm text-gray-500">
+                          {person.status || person.email}
+                        </p>
+
+                      </div>
+
+                    </button>
+                  ))}
+
+              </div>
             )}
 
         </div>
@@ -915,7 +1561,11 @@ export default function ChatPage() {
       {/* CHAT AREA */}
       {/* ====================================== */}
 
-      <section className="hidden min-w-0 flex-1 flex-col md:flex">
+      <section
+        className={`${mobileChatOpen ? "flex" : "hidden"
+          } h-full min-h-0 min-w-0 flex-1 flex-col
+  md:flex`}
+      >
 
         {/* NO CHAT SELECTED */}
 
@@ -944,8 +1594,28 @@ export default function ChatPage() {
           <>
             {/* CHAT HEADER */}
 
-            <header className="flex h-16 items-center border-b border-gray-200 bg-white px-5">
-
+            <header className="flex h-16 shrink-0 items-center border-b border-gray-200 bg-white px-3 md:px-5">
+              <button
+  type="button"
+  onClick={handleMobileBack}
+  aria-label="Back to conversations"
+  className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-gray-700 hover:bg-gray-100 md:hidden"
+>
+  <svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="m12 19-7-7 7-7" />
+    <path d="M5 12h14" />
+  </svg>
+</button>
               <div className="flex h-11 w-11 items-center justify-center rounded-full bg-gray-800 font-semibold text-white">
 
                 {selectedUser.name
@@ -1006,7 +1676,11 @@ export default function ChatPage() {
 
             {/* MESSAGES */}
 
-            <div className="flex-1 overflow-y-auto bg-gray-50 p-5">
+            <div
+              ref={messagesContainerRef}
+              onScroll={handleMessageScroll}
+              className="min-h-0 flex-1 overflow-y-auto bg-gray-50 p-3 md:p-5"
+            >
 
               {loadingConversation ||
                 loadingMessages ? (
@@ -1068,34 +1742,44 @@ export default function ChatPage() {
                         >
 
                           <div
-                            className={`max-w-md rounded-2xl px-4 py-3 shadow-sm ${mine
+                            className={`max-w-[85%] break-words rounded-2xl px-3 py-2 shadow-sm md:max-w-md md:px-4 md:py-3 ${mine
                               ? "rounded-tr-sm bg-green-100"
                               : "rounded-tl-sm bg-white"
                               }`}
                           >
 
-                            <p className="break-words text-sm text-gray-900">
+                            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-gray-900">
                               {
                                 message.text
                               }
                             </p>
 
-                            <div className="mt-1 flex justify-end">
+                            <div className="mt-1 flex items-center justify-end gap-1">
 
                               <span className="text-[11px] text-gray-500">
-                                {message.createdAt
-                                  ? new Date(
-                                    message.createdAt
-                                  ).toLocaleTimeString(
-                                    [],
-                                    {
-                                      hour: "2-digit",
-                                      minute:
-                                        "2-digit",
-                                    }
-                                  )
-                                  : ""}
+                                {new Date(
+                                  message.createdAt
+                                ).toLocaleTimeString(
+                                  [],
+                                  {
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  }
+                                )}
                               </span>
+
+                              {/* Message read status */}
+                              {mine && (
+                                <span
+                                  className={`ml-1 text-sm font-semibold ${message.seen
+                                    ? "text-blue-600"
+                                    : "text-gray-500"
+                                    }`}
+                                  title={message.seen ? "Read" : "Sent"}
+                                >
+                                  {message.seen ? "✓✓" : "✓"}
+                                </span>
+                              )}
 
                             </div>
 
@@ -1108,6 +1792,8 @@ export default function ChatPage() {
 
                 </div>
               )}
+              <div ref={messagesEndRef} />
+
 
             </div>
             {isTyping && (
@@ -1123,7 +1809,7 @@ export default function ChatPage() {
               onSubmit={
                 handleSendMessage
               }
-              className="border-t border-gray-200 bg-white p-3"
+              className="shrink-0 border-t border-gray-200 bg-white p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-3"
             >
 
               <div className="flex items-center gap-2">
@@ -1175,7 +1861,7 @@ export default function ChatPage() {
                     !conversation ||
                     sendingMessage
                   }
-                  className="flex-1 rounded-xl bg-gray-100 px-4 py-3 text-sm text-gray-900 outline-none placeholder:text-gray-500 focus:ring-2 focus:ring-gray-300 disabled:cursor-not-allowed disabled:opacity-60"
+                  className="min-w-0 flex-1 rounded-xl bg-gray-100 px-3 py-3 text-base text-gray-900 outline-none placeholder:text-gray-500 focus:ring-2 focus:ring-gray-300 disabled:cursor-not-allowed disabled:opacity-60 md:text-sm"
                 />
 
                 <button
@@ -1185,7 +1871,7 @@ export default function ChatPage() {
                     !messageText.trim() ||
                     sendingMessage
                   }
-                  className="rounded-xl bg-gray-900 px-5 py-3 font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="shrink-0 rounded-xl bg-gray-900 px-4 py-3 font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-50 md:px-5"
                 >
                   {sendingMessage
                     ? "..."
