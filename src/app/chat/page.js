@@ -1799,7 +1799,7 @@ export default function ChatPage() {
             {isTyping && (
               <div className="border-t border-gray-100 bg-white px-5 py-2">
                 <p className="text-xs font-medium text-gray-500">
-                  {selectedUser?.name} is typing...
+                  {selectedUser?.name} is typing....
                 </p>
               </div>
             )}
