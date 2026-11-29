@@ -4,7 +4,7 @@ import { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import socket from "@/lib/socket";
 
-const API_URL = "http://localhost:5000";
+const API_URL = "process.env.NEXT_PUBLIC_API_URL";
 
 export default function ChatPage() {
   const router = useRouter();
