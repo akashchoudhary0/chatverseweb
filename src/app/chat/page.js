@@ -4,6 +4,20 @@ import { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import socket from "@/lib/socket";
 
+import {
+  Phone,
+  Video,
+  X,
+  MessageCircle,
+} from "lucide-react";
+import useWebRTC from "@/hooks/useWebRTC";
+
+import IncomingCall from "@/components/calls/IncomingCall";
+import OutgoingCall from "@/components/calls/OutgoingCall";
+import VideoCall from "@/components/calls/VideoCall";
+
+import CallHistory from "@/components/calls/CallHistory";
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL;
 
 export default function ChatPage() {
@@ -28,6 +42,13 @@ export default function ChatPage() {
     useState(true);
 
   const [chatFilter, setChatFilter] = useState("all");
+
+  const [activeTab, setActiveTab] = useState("chats");
+
+  const [callbackParticipant, setCallbackParticipant] =
+    useState(null);
+
+  const [callbackError, setCallbackError] = useState("");
   const [mobileChatOpen, setMobileChatOpen] =
     useState(false);
 
@@ -49,9 +70,68 @@ export default function ChatPage() {
   const [typingTimeout, setTypingTimeout] = useState(null);
 
   const [error, setError] = useState("");
+  // ============================================
+  // AUDIO AND VIDEO CALLING
+  // ============================================
+
+  const currentUserId =
+    user?._id || user?.id || user?.userId;
+
+  const {
+    call,
+    callStatus,
+    localStream,
+    remoteStream,
+    isMuted,
+    isCameraOff,
+    callError,
+    startCall,
+    acceptCall,
+    rejectCall,
+    endCall,
+    toggleMute,
+    toggleCamera,
+    clearCallError,
+  } = useWebRTC(socket, currentUserId);
 
 
+  // ============================================
+  // GET CALL PARTICIPANT INFORMATION
+  // ============================================
 
+  const callParticipantId = call
+    ? String(call.callerId) === String(currentUserId)
+      ? call.receiverId
+      : call.callerId
+    : null;
+
+  const callParticipant = callParticipantId
+    ? users.find(
+      (person) =>
+        String(person._id || person.id) ===
+        String(callParticipantId)
+    ) ||
+    conversations
+      .flatMap((chat) => chat.participants || [])
+      .find(
+        (person) =>
+          person &&
+          String(person._id || person.id) ===
+          String(callParticipantId)
+      ) ||
+    (
+      String(selectedUser?._id) ===
+        String(callParticipantId)
+        ? selectedUser
+        : null
+    ) ||
+    (
+      String(callbackParticipant?._id) ===
+        String(callParticipantId)
+        ? callbackParticipant
+        : null
+    )
+    : null;
   // ============================================
   // AUTOMATIC MESSAGE SCROLLING
   // ============================================
@@ -974,16 +1054,112 @@ export default function ChatPage() {
   };
 
   // ============================================
+  // START AUDIO OR VIDEO CALL
+  // ============================================
+
+  const handleStartCall = (callType) => {
+    if (!conversation?._id || loadingConversation) {
+      setError("Please open a conversation first");
+      return;
+    }
+
+    if (!socket.connected) {
+      setError("Socket is not connected");
+      return;
+    }
+
+    if (callStatus !== "idle") {
+      return;
+    }
+
+    setError("");
+    clearCallError();
+
+    startCall(conversation._id, callType);
+  };
+
+  // ============================================
+  // CALL AGAIN FROM CALL HISTORY
+  // ============================================
+
+  const handleCallAgain = (callRecord) => {
+    setCallbackError("");
+
+    if (!callRecord || callStatus !== "idle") {
+      return;
+    }
+
+    if (!socket.connected) {
+      setCallbackError(
+        "Socket is not connected. Please try again."
+      );
+      return;
+    }
+
+    const conversationId =
+      callRecord.conversation?._id ||
+      callRecord.conversation;
+
+    if (
+      !conversationId ||
+      typeof conversationId !== "string"
+    ) {
+      setCallbackError(
+        "Conversation is not available"
+      );
+      return;
+    }
+
+    if (
+      !["audio", "video"].includes(
+        callRecord.callType
+      )
+    ) {
+      setCallbackError("Invalid call type");
+      return;
+    }
+
+    const isOutgoing = callRecord.direction
+      ? callRecord.direction === "outgoing"
+      : String(
+        callRecord.caller?._id ||
+        callRecord.caller
+      ) === String(currentUserId);
+
+    const participant = isOutgoing
+      ? callRecord.receiver
+      : callRecord.caller;
+
+    if (!participant?._id) {
+      setCallbackError(
+        "Call participant is not available"
+      );
+      return;
+    }
+
+    setCallbackParticipant(participant);
+
+    setError("");
+    clearCallError();
+
+    startCall(
+      conversationId,
+      callRecord.callType
+    );
+  };
+
+  // ============================================
   // 9. LOGOUT
   // ============================================
 
   const handleLogout = () => {
+    // Release active call resources
+    endCall();
+
     localStorage.removeItem("token");
     localStorage.removeItem("user");
 
-    if (socket.connected) {
-      socket.disconnect();
-    }
+    socket.disconnect();
 
     router.push("/login");
   };
@@ -1264,6 +1440,53 @@ export default function ChatPage() {
           </div>
 
         </div>
+
+        {/* ====================================== */}
+        {/* SIDEBAR NAVIGATION */}
+        {/* ====================================== */}
+
+        <div className="flex shrink-0 gap-2 border-b border-gray-200 px-3 py-3">
+
+          {/* CHATS TAB */}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("chats");
+              setCallbackError("");
+            }}
+            aria-pressed={activeTab === "chats"}
+            className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${activeTab === "chats"
+              ? "bg-green-100 text-green-800"
+              : "text-gray-600 hover:bg-gray-100"
+              }`}
+          >
+            <MessageCircle size={19} />
+            Chats
+          </button>
+
+          {/* CALLS TAB */}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("calls");
+              setSearch("");
+              setCallbackError("");
+            }}
+            aria-pressed={activeTab === "calls"}
+            className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${activeTab === "calls"
+              ? "bg-green-100 text-green-800"
+              : "text-gray-600 hover:bg-gray-100"
+              }`}
+          >
+            <Phone size={19} />
+            Calls
+          </button>
+
+        </div>
+        {activeTab === "chats" ? (
+          <>
 
         {/* SEARCH */}
         <div className="px-3 pb-2 pt-3">
@@ -1555,339 +1778,479 @@ export default function ChatPage() {
 
         </div>
 
-      </aside>
+      </>
+      ) : (
+      <>
+        {callbackError && (
+          <div
+            role="alert"
+            className="mx-3 mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700"
+          >
+            {callbackError}
+          </div>
+        )}
 
-      {/* ====================================== */}
-      {/* CHAT AREA */}
-      {/* ====================================== */}
+        <CallHistory
+          socket={socket}
+          currentUserId={currentUserId}
+          onCallAgain={handleCallAgain}
+          callStatus={callStatus}
+        />
+      </>
+)}
 
-      <section
-        className={`${mobileChatOpen ? "flex" : "hidden"
-          } h-full min-h-0 min-w-0 flex-1 flex-col
+    </aside>
+
+      {/* ====================================== */ }
+  {/* CHAT AREA */ }
+  {/* ====================================== */ }
+
+  <section
+    className={`${mobileChatOpen ? "flex" : "hidden"
+      } h-full min-h-0 min-w-0 flex-1 flex-col
   md:flex`}
-      >
+  >
 
-        {/* NO CHAT SELECTED */}
+    {/* NO CHAT SELECTED */}
 
-        {!selectedUser && (
-          <div className="flex flex-1 flex-col items-center justify-center bg-gray-50">
+    {!selectedUser && (
+      <div className="flex flex-1 flex-col items-center justify-center bg-gray-50">
 
-            <div className="mb-5 flex h-20 w-20 items-center justify-center rounded-full bg-gray-200 text-4xl">
-              💬
-            </div>
+        <div className="mb-5 flex h-20 w-20 items-center justify-center rounded-full bg-gray-200 text-4xl">
+          💬
+        </div>
 
-            <h2 className="text-2xl font-bold text-gray-900">
-              Welcome to ChatVerse
+        <h2 className="text-2xl font-bold text-gray-900">
+          Welcome to ChatVerse
+        </h2>
+
+        <p className="mt-2 max-w-md text-center text-gray-600">
+          Search for a person and select
+          them to start a conversation.
+        </p>
+
+      </div>
+    )}
+
+    {/* CHAT */}
+
+    {selectedUser && (
+      <>
+        {/* CHAT HEADER */}
+
+        <header className="flex h-16 shrink-0 items-center border-b border-gray-200 bg-white px-3 md:px-5">
+          <button
+            type="button"
+            onClick={handleMobileBack}
+            aria-label="Back to conversations"
+            className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-gray-700 hover:bg-gray-100 md:hidden"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="m12 19-7-7 7-7" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gray-800 font-semibold text-white">
+
+            {selectedUser.name
+              ?.charAt(0)
+              .toUpperCase()}
+
+          </div>
+
+          <div className="ml-3 min-w-0 flex-1">
+
+            <h2 className="truncate font-semibold text-gray-900">
+              {selectedUser.name}
             </h2>
 
-            <p className="mt-2 max-w-md text-center text-gray-600">
-              Search for a person and select
-              them to start a conversation.
+            <div className="flex items-center gap-2">
+
+              <div
+                className={`h-2 w-2 rounded-full ${selectedUser.isOnline
+                  ? "bg-green-500"
+                  : "bg-gray-400"
+                  }`}
+              />
+
+              <p
+                className={`text-xs font-medium ${selectedUser.isOnline
+                  ? "text-green-600"
+                  : "text-gray-500"
+                  }`}
+              >
+                {selectedUser.isOnline
+                  ? "Online"
+                  : selectedUser.lastSeen
+                    ? `Last seen ${new Date(
+                      selectedUser.lastSeen
+                    ).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}`
+                    : "Offline"}
+              </p>
+
+            </div>
+          </div>
+
+          {/* AUDIO AND VIDEO CALL BUTTONS */}
+
+          <div className="ml-2 flex shrink-0 items-center gap-1 md:gap-3">
+
+            {/* Audio Call */}
+
+            <button
+              type="button"
+              onClick={() => handleStartCall("audio")}
+              disabled={
+                !conversation?._id ||
+                loadingConversation ||
+                callStatus !== "idle"
+              }
+              title="Audio call"
+              aria-label="Start audio call"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-green-700 transition hover:bg-green-50 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Phone size={21} />
+            </button>
+
+            {/* Video Call */}
+
+            <button
+              type="button"
+              onClick={() => handleStartCall("video")}
+              disabled={
+                !conversation?._id ||
+                loadingConversation ||
+                callStatus !== "idle"
+              }
+              title="Video call"
+              aria-label="Start video call"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-green-700 transition hover:bg-green-50 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Video size={23} />
+            </button>
+
+          </div>
+
+        </header>
+
+        {/* ERROR */}
+
+        {error && (
+          <div className="border-b border-red-200 bg-red-50 px-5 py-3">
+
+            <p className="text-sm font-medium text-red-700">
+              {error}
             </p>
 
           </div>
         )}
 
-        {/* CHAT */}
+        {/* MESSAGES */}
 
-        {selectedUser && (
-          <>
-            {/* CHAT HEADER */}
+        <div
+          ref={messagesContainerRef}
+          onScroll={handleMessageScroll}
+          className="min-h-0 flex-1 overflow-y-auto bg-gray-50 p-3 md:p-5"
+        >
 
-            <header className="flex h-16 shrink-0 items-center border-b border-gray-200 bg-white px-3 md:px-5">
-              <button
-  type="button"
-  onClick={handleMobileBack}
-  aria-label="Back to conversations"
-  className="mr-3 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-gray-700 hover:bg-gray-100 md:hidden"
->
-  <svg
-    xmlns="http://www.w3.org/2000/svg"
-    width="24"
-    height="24"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="m12 19-7-7 7-7" />
-    <path d="M5 12h14" />
-  </svg>
-</button>
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-gray-800 font-semibold text-white">
+          {loadingConversation ||
+            loadingMessages ? (
+            <div className="flex h-full items-center justify-center">
 
-                {selectedUser.name
-                  ?.charAt(0)
-                  .toUpperCase()}
+              <div className="text-center">
 
-              </div>
-
-              <div className="ml-3">
-
-                <h2 className="font-semibold text-gray-900">
-                  {selectedUser.name}
-                </h2>
-
-                <div className="flex items-center gap-2">
-
-                  <div
-                    className={`h-2 w-2 rounded-full ${selectedUser.isOnline
-                      ? "bg-green-500"
-                      : "bg-gray-400"
-                      }`}
-                  />
-
-                  <p
-                    className={`text-xs font-medium ${selectedUser.isOnline
-                      ? "text-green-600"
-                      : "text-gray-500"
-                      }`}
-                  >
-                    {selectedUser.isOnline
-                      ? "Online"
-                      : selectedUser.lastSeen
-                        ? `Last seen ${new Date(
-                          selectedUser.lastSeen
-                        ).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}`
-                        : "Offline"}
-                  </p>
-
+                <div className="mb-3 text-3xl">
+                  ⏳
                 </div>
-              </div>
 
-            </header>
-
-            {/* ERROR */}
-
-            {error && (
-              <div className="border-b border-red-200 bg-red-50 px-5 py-3">
-
-                <p className="text-sm font-medium text-red-700">
-                  {error}
+                <p className="font-medium text-gray-700">
+                  Loading messages...
                 </p>
 
               </div>
-            )}
-
-            {/* MESSAGES */}
-
-            <div
-              ref={messagesContainerRef}
-              onScroll={handleMessageScroll}
-              className="min-h-0 flex-1 overflow-y-auto bg-gray-50 p-3 md:p-5"
-            >
-
-              {loadingConversation ||
-                loadingMessages ? (
-                <div className="flex h-full items-center justify-center">
-
-                  <div className="text-center">
-
-                    <div className="mb-3 text-3xl">
-                      ⏳
-                    </div>
-
-                    <p className="font-medium text-gray-700">
-                      Loading messages...
-                    </p>
-
-                  </div>
-
-                </div>
-              ) : messages.length === 0 ? (
-                <div className="flex h-full items-center justify-center">
-
-                  <div className="text-center">
-
-                    <div className="mb-4 text-4xl">
-                      👋
-                    </div>
-
-                    <h2 className="text-xl font-bold text-gray-900">
-                      No messages yet
-                    </h2>
-
-                    <p className="mt-2 text-gray-600">
-                      Send a message to{" "}
-                      {selectedUser.name}.
-                    </p>
-
-                  </div>
-
-                </div>
-              ) : (
-                <div className="flex flex-col gap-3">
-
-                  {messages.map(
-                    (message) => {
-                      const mine =
-                        isMyMessage(
-                          message
-                        );
-
-                      return (
-                        <div
-                          key={
-                            message._id
-                          }
-                          className={`flex ${mine
-                            ? "justify-end"
-                            : "justify-start"
-                            }`}
-                        >
-
-                          <div
-                            className={`max-w-[85%] break-words rounded-2xl px-3 py-2 shadow-sm md:max-w-md md:px-4 md:py-3 ${mine
-                              ? "rounded-tr-sm bg-green-100"
-                              : "rounded-tl-sm bg-white"
-                              }`}
-                          >
-
-                            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-gray-900">
-                              {
-                                message.text
-                              }
-                            </p>
-
-                            <div className="mt-1 flex items-center justify-end gap-1">
-
-                              <span className="text-[11px] text-gray-500">
-                                {new Date(
-                                  message.createdAt
-                                ).toLocaleTimeString(
-                                  [],
-                                  {
-                                    hour: "2-digit",
-                                    minute: "2-digit",
-                                  }
-                                )}
-                              </span>
-
-                              {/* Message read status */}
-                              {mine && (
-                                <span
-                                  className={`ml-1 text-sm font-semibold ${message.seen
-                                    ? "text-blue-600"
-                                    : "text-gray-500"
-                                    }`}
-                                  title={message.seen ? "Read" : "Sent"}
-                                >
-                                  {message.seen ? "✓✓" : "✓"}
-                                </span>
-                              )}
-
-                            </div>
-
-                          </div>
-
-                        </div>
-                      );
-                    }
-                  )}
-
-                </div>
-              )}
-              <div ref={messagesEndRef} />
-
 
             </div>
-            {isTyping && (
-              <div className="border-t border-gray-100 bg-white px-5 py-2">
-                <p className="text-xs font-medium text-gray-500">
-                  {selectedUser?.name} is typing....
+          ) : messages.length === 0 ? (
+            <div className="flex h-full items-center justify-center">
+
+              <div className="text-center">
+
+                <div className="mb-4 text-4xl">
+                  👋
+                </div>
+
+                <h2 className="text-xl font-bold text-gray-900">
+                  No messages yet
+                </h2>
+
+                <p className="mt-2 text-gray-600">
+                  Send a message to{" "}
+                  {selectedUser.name}.
                 </p>
-              </div>
-            )}
-            {/* MESSAGE INPUT */}
-
-            <form
-              onSubmit={
-                handleSendMessage
-              }
-              className="shrink-0 border-t border-gray-200 bg-white p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-3"
-            >
-
-              <div className="flex items-center gap-2">
-
-                <button
-                  type="button"
-                  className="rounded-lg p-2 text-xl text-gray-700 hover:bg-gray-100"
-                >
-                  📎
-                </button>
-
-
-                <input
-                  type="text"
-                  value={messageText}
-                  onChange={(e) => {
-                    const value = e.target.value;
-
-                    setMessageText(value);
-
-                    if (!conversation || !socket.connected) {
-                      return;
-                    }
-
-                    // Tell other user that we started typing
-                    socket.emit("typing:start", {
-                      conversationId: conversation._id,
-                    });
-
-                    // Clear previous timer
-                    if (typingTimeout) {
-                      clearTimeout(typingTimeout);
-                    }
-
-                    // Stop typing after 1 second
-                    const timeout = setTimeout(() => {
-                      socket.emit("typing:stop", {
-                        conversationId: conversation._id,
-                      });
-                    }, 1000);
-
-                    setTypingTimeout(timeout);
-                  }}
-                  onKeyDown={
-                    handleKeyDown
-                  }
-                  placeholder="Type a message..."
-                  disabled={
-                    !conversation ||
-                    sendingMessage
-                  }
-                  className="min-w-0 flex-1 rounded-xl bg-gray-100 px-3 py-3 text-base text-gray-900 outline-none placeholder:text-gray-500 focus:ring-2 focus:ring-gray-300 disabled:cursor-not-allowed disabled:opacity-60 md:text-sm"
-                />
-
-                <button
-                  type="submit"
-                  disabled={
-                    !conversation ||
-                    !messageText.trim() ||
-                    sendingMessage
-                  }
-                  className="shrink-0 rounded-xl bg-gray-900 px-4 py-3 font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-50 md:px-5"
-                >
-                  {sendingMessage
-                    ? "..."
-                    : "➤"}
-                </button>
 
               </div>
 
-            </form>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
 
-          </>
+              {messages.map(
+                (message) => {
+                  const mine =
+                    isMyMessage(
+                      message
+                    );
+
+                  return (
+                    <div
+                      key={
+                        message._id
+                      }
+                      className={`flex ${mine
+                        ? "justify-end"
+                        : "justify-start"
+                        }`}
+                    >
+
+                      <div
+                        className={`max-w-[85%] break-words rounded-2xl px-3 py-2 shadow-sm md:max-w-md md:px-4 md:py-3 ${mine
+                          ? "rounded-tr-sm bg-green-100"
+                          : "rounded-tl-sm bg-white"
+                          }`}
+                      >
+
+                        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm text-gray-900">
+                          {
+                            message.text
+                          }
+                        </p>
+
+                        <div className="mt-1 flex items-center justify-end gap-1">
+
+                          <span className="text-[11px] text-gray-500">
+                            {new Date(
+                              message.createdAt
+                            ).toLocaleTimeString(
+                              [],
+                              {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              }
+                            )}
+                          </span>
+
+                          {/* Message read status */}
+                          {mine && (
+                            <span
+                              className={`ml-1 text-sm font-semibold ${message.seen
+                                ? "text-blue-600"
+                                : "text-gray-500"
+                                }`}
+                              title={message.seen ? "Read" : "Sent"}
+                            >
+                              {message.seen ? "✓✓" : "✓"}
+                            </span>
+                          )}
+
+                        </div>
+
+                      </div>
+
+                    </div>
+                  );
+                }
+              )}
+
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+
+
+        </div>
+        {isTyping && (
+          <div className="border-t border-gray-100 bg-white px-5 py-2">
+            <p className="text-xs font-medium text-gray-500">
+              {selectedUser?.name} is typing....
+            </p>
+          </div>
         )}
+        {/* MESSAGE INPUT */}
 
-      </section>
+        <form
+          onSubmit={
+            handleSendMessage
+          }
+          className="shrink-0 border-t border-gray-200 bg-white p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-3"
+        >
 
-    </main>
+          <div className="flex items-center gap-2">
+
+            <button
+              type="button"
+              className="rounded-lg p-2 text-xl text-gray-700 hover:bg-gray-100"
+            >
+              📎
+            </button>
+
+
+            <input
+              type="text"
+              value={messageText}
+              onChange={(e) => {
+                const value = e.target.value;
+
+                setMessageText(value);
+
+                if (!conversation || !socket.connected) {
+                  return;
+                }
+
+                // Tell other user that we started typing
+                socket.emit("typing:start", {
+                  conversationId: conversation._id,
+                });
+
+                // Clear previous timer
+                if (typingTimeout) {
+                  clearTimeout(typingTimeout);
+                }
+
+                // Stop typing after 1 second
+                const timeout = setTimeout(() => {
+                  socket.emit("typing:stop", {
+                    conversationId: conversation._id,
+                  });
+                }, 1000);
+
+                setTypingTimeout(timeout);
+              }}
+              onKeyDown={
+                handleKeyDown
+              }
+              placeholder="Type a message..."
+              disabled={
+                !conversation ||
+                sendingMessage
+              }
+              className="min-w-0 flex-1 rounded-xl bg-gray-100 px-3 py-3 text-base text-gray-900 outline-none placeholder:text-gray-500 focus:ring-2 focus:ring-gray-300 disabled:cursor-not-allowed disabled:opacity-60 md:text-sm"
+            />
+
+            <button
+              type="submit"
+              disabled={
+                !conversation ||
+                !messageText.trim() ||
+                sendingMessage
+              }
+              className="shrink-0 rounded-xl bg-gray-900 px-4 py-3 font-medium text-white transition hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-50 md:px-5"
+            >
+              {sendingMessage
+                ? "..."
+                : "➤"}
+            </button>
+
+          </div>
+
+        </form>
+
+      </>
+    )}
+
+  </section>
+
+  {/* ====================================== */ }
+  {/* INCOMING CALL */ }
+  {/* ====================================== */ }
+
+  {
+    callStatus === "incoming" && call && (
+      <IncomingCall
+        call={call}
+        caller={callParticipant}
+        onAccept={acceptCall}
+        onReject={rejectCall}
+      />
+    )
+  }
+
+  {/* ====================================== */ }
+  {/* OUTGOING CALL */ }
+  {/* ====================================== */ }
+
+  {
+    callStatus === "outgoing" && call && (
+      <OutgoingCall
+        call={call}
+        receiver={callParticipant}
+        onCancel={endCall}
+      />
+    )
+  }
+
+  {/* ====================================== */ }
+  {/* ACTIVE AUDIO OR VIDEO CALL */ }
+  {/* ====================================== */ }
+
+  {
+    (
+      callStatus === "connecting" ||
+      callStatus === "connected"
+    ) && call && (
+      <VideoCall
+        key={call.callId}
+        call={call}
+        callStatus={callStatus}
+        participant={callParticipant}
+        localStream={localStream}
+        remoteStream={remoteStream}
+        isMuted={isMuted}
+        isCameraOff={isCameraOff}
+        onToggleMute={toggleMute}
+        onToggleCamera={toggleCamera}
+        onEndCall={endCall}
+      />
+    )
+  }
+
+  {/* ====================================== */ }
+  {/* CALL ERROR NOTIFICATION */ }
+  {/* ====================================== */ }
+
+  {
+    callError && (
+      <div
+        role="alert"
+        className="fixed inset-x-4 top-4 z-[110] mx-auto flex max-w-md items-center gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-red-700 shadow-lg"
+      >
+        <p className="flex-1 text-sm font-medium">
+          {callError}
+        </p>
+
+        <button
+          type="button"
+          onClick={clearCallError}
+          aria-label="Dismiss error"
+          className="rounded-full p-1 hover:bg-red-100"
+        >
+          <X size={18} />
+        </button>
+      </div>
+    )
+  }
+
+    </main >
   );
 }
-
